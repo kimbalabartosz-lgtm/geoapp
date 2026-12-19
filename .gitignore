@@ -1,0 +1,30 @@
+# Python / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+
+# Virtual environments & caches
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local databases & sample outputs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.ags
+*.gpkg
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
