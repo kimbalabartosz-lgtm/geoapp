@@ -1,0 +1,8 @@
+hole_id;depth_from;depth_to;lith_code;lith_description;moisture_state;consistency
+BH-01;0.0;1.5;N;Nasyp niebudowlany;wilgotny;
+BH-01;1.5;4.5;Gp;Glina piaszczysta;małowilgotna;tpl
+BH-01;4.5;10.0;Ps;Piasek średni;nawodniony;
+BH-02;0.0;2.0;Pd;Piasek drobny;wilgotny;
+BH-02;2.0;8.0;I;Ił warwowy;małowilgotny;pzw
+BH-03;0.0;3.5;G;Glina zwałowa;wilgotna;tpl
+BH-03;3.5;12.0;Ż;Żwir z otoczakami;nawodniony;

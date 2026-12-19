@@ -315,3 +315,107 @@ def test_cli_import_type_error_blocks_subsequent_export(tmp_path: Path) -> None:
     assert res_exp.exit_code == 1
     assert "IMPORT_TYPE_ERROR" in res_exp.output
     assert not ags_path.exists()
+
+
+def test_cli_new_exports_import_ags4_diff_and_lifecycle(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    clean_csv = repo_root / "examples" / "clean_csv"
+    dirty_xlsx = repo_root / "examples" / "dirty_boreholes.xlsx"
+    assert clean_csv.is_dir() and dirty_xlsx.is_file()
+
+    db_path = tmp_path / "full.sqlite"
+    ags_path = tmp_path / "clean.ags"
+    geojson_path = tmp_path / "clean.geojson"
+    dxf_path = tmp_path / "clean.dxf"
+    cards_path = tmp_path / "cards.html"
+
+    # 1. Import examples/clean_csv with --strict
+    res_csv = runner.invoke(
+        app,
+        [
+            "import-csv",
+            str(clean_csv),
+            "--db",
+            str(db_path),
+            "--project-id",
+            "ex-clean",
+            "--strict",
+        ],
+    )
+    assert res_csv.exit_code == 0, res_csv.output
+
+    # 2. Export AGS4, GeoJSON, DXF, HTML/SVG cards
+    assert runner.invoke(app, ["export-ags4", "ex-clean", str(ags_path), "--db", str(db_path)]).exit_code == 0
+    assert runner.invoke(app, ["export-geojson", "ex-clean", str(geojson_path), "--db", str(db_path)]).exit_code == 0
+    assert runner.invoke(app, ["export-dxf", "ex-clean", str(dxf_path), "--db", str(db_path)]).exit_code == 0
+    assert runner.invoke(app, ["export-cards", "ex-clean", str(cards_path), "--db", str(db_path)]).exit_code == 0
+
+    geo_data = json.loads(geojson_path.read_text(encoding="utf-8"))
+    assert geo_data["type"] == "FeatureCollection"
+    assert len(geo_data["features"]) == 3
+    assert "POINT" in dxf_path.read_text(encoding="utf-8")
+    assert "<svg" in cards_path.read_text(encoding="utf-8")
+
+    # 3. Re-import exported AGS4 into another project
+    res_ags_in = runner.invoke(
+        app,
+        [
+            "import-ags4",
+            str(ags_path),
+            "--db",
+            str(db_path),
+            "--project-id",
+            "ex-from-ags",
+            "--strict",
+        ],
+    )
+    assert res_ags_in.exit_code == 0, res_ags_in.output
+
+    # 4. Extended audit + runs + diff
+    res_ext = runner.invoke(
+        app,
+        ["audit", "ex-clean", "--db", str(db_path), "--check-lith-codes", "--json"],
+    )
+    assert res_ext.exit_code == 0, res_ext.output
+    audit_payload = json.loads(res_ext.output)
+    assert audit_payload["passed_gate"] is True
+
+    res_runs = runner.invoke(app, ["runs", "ex-clean", "--db", str(db_path), "--json"])
+    assert res_runs.exit_code == 0
+    assert len(json.loads(res_runs.output)) >= 2
+
+    diff_md = tmp_path / "diff.md"
+    res_diff = runner.invoke(
+        app,
+        ["diff", "ex-clean", str(dirty_xlsx), "--db", str(db_path), "--report-md", str(diff_md)],
+    )
+    assert res_diff.exit_code == 0, res_diff.output
+    assert diff_md.exists()
+
+    # 5. Import examples/dirty_boreholes.xlsx and propose unit + EOH + axis-swap fixes
+    res_dirty = runner.invoke(
+        app,
+        ["import-xlsx", str(dirty_xlsx), "--db", str(db_path), "--project-id", "ex-dirty"],
+    )
+    assert res_dirty.exit_code == 0, res_dirty.output
+    assert runner.invoke(app, ["propose-unit-fix", "ex-dirty", "--db", str(db_path)]).exit_code == 0
+    assert runner.invoke(app, ["propose-eoh-sync", "ex-dirty", "--db", str(db_path)]).exit_code == 0
+
+    res_cs = runner.invoke(
+        app,
+        ["changesets", "ex-dirty", "--db", str(db_path), "--pending", "--json"],
+    )
+    assert res_cs.exit_code == 0
+    assert len(json.loads(res_cs.output)) >= 2
+
+    # 6. delete-project requires --yes
+    assert runner.invoke(app, ["delete-project", "ex-from-ags", "--db", str(db_path)]).exit_code == 2
+    assert runner.invoke(app, ["delete-project", "ex-from-ags", "--db", str(db_path), "--yes"]).exit_code == 0
+
+
+def test_cli_import_mdb_reports_missing_driver_cleanly(tmp_path: Path) -> None:
+    fake_mdb = tmp_path / "test.mdb"
+    fake_mdb.write_bytes(b"not-real-mdb")
+    res = runner.invoke(app, ["import-mdb", str(fake_mdb), "--db", str(tmp_path / "db.sqlite")])
+    assert res.exit_code == 1
+    assert "pyodbc" in res.output or "ODBC" in res.output

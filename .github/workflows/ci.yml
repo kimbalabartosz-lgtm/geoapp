@@ -28,11 +28,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,gis]"
 
-      - name: Run pytest
-        run: pytest -v
+      - name: Run ruff lint
+        run: ruff check src tests
 
       - name: Run mypy strict
         run: mypy
+
+      - name: Run pytest
+        run: pytest -v
 
       - name: Smoke-check CLI entrypoint
         run: geobridge --help

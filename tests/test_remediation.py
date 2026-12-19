@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -10,16 +10,20 @@ from geobridge.models import (
     Borehole,
     ChangeSet,
     DatasetBundle,
+    InSituTest,
     LithologyInterval,
     ProjectMeta,
     SampleRecord,
     Severity,
+    WaterObservation,
 )
 from geobridge.qa.engine import QAEngine
 from geobridge.remediation import (
     apply_changesets_to_bundle,
     apply_project_changesets,
     propose_axis_swap_changesets,
+    propose_eoh_sync_changesets,
+    propose_unit_scale_changesets,
 )
 from geobridge.storage.sqlite_store import SQLiteStore
 from tests.fixtures.dirty_bundle import build_dirty_bundle
@@ -195,7 +199,7 @@ def test_apply_changesets_rejects_unapproved_and_already_applied() -> None:
         new_value="12.0",
         reason="Correction",
         approved=True,
-        applied_at=datetime.now(timezone.utc),
+        applied_at=datetime.now(UTC),
     )
     with pytest.raises(ValueError, match="zastosowany"):
         apply_changesets_to_bundle(bundle, [already_applied])
@@ -478,3 +482,440 @@ def test_end_to_end_remediation_clears_epsg_2180_gate(tmp_path: Path) -> None:
     after_report = engine.run(store.load_bundle(bundle.project.project_id))
     assert after_report.passed_gate is True
     assert after_report.findings == []
+
+
+def test_propose_axis_swap_cluster_suspect_and_deduplication(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "cluster_swap.sqlite")
+    bundle = DatasetBundle(
+        project=ProjectMeta(
+            project_id="proj-cluster-swap",
+            name="Cluster Axis Swap",
+            crs_epsg=2180,
+            source_sha256="c" * 64,
+        ),
+        boreholes=[
+            Borehole(
+                hole_id="BH-1",
+                x=520_000.0,
+                y=640_000.0,
+                z_collar=120.0,
+                depth_total=10.0,
+                source_row_ref="BH:1",
+            ),
+            Borehole(
+                hole_id="BH-2",
+                x=521_000.0,
+                y=641_000.0,
+                z_collar=122.0,
+                depth_total=10.0,
+                source_row_ref="BH:2",
+            ),
+            Borehole(
+                hole_id="BH-SWAP",
+                x=640_500.0,
+                y=520_500.0,
+                z_collar=118.0,
+                depth_total=10.0,
+                source_row_ref="BH:3",
+            ),
+        ],
+    )
+    store.save_bundle(bundle, actor="importer")
+
+    engine = QAEngine()
+    before_report = engine.run(bundle)
+    assert [f.code for f in before_report.findings] == ["CRS_CLUSTER_AXIS_SWAP_SUSPECT"]
+    assert before_report.findings[0].severity == Severity.WARN
+
+    proposed = propose_axis_swap_changesets(bundle, before_report.findings)
+    assert len(proposed) == 2
+    assert all(not cs.approved for cs in proposed)
+    assert all(cs.record_key == "BH:3" for cs in proposed)
+    assert all("CRS_CLUSTER_AXIS_SWAP_SUSPECT" in cs.reason for cs in proposed)
+    by_field = {cs.field_name: cs for cs in proposed}
+    assert by_field["x"].old_value == "640500.0"
+    assert by_field["x"].new_value == "520500.0"
+    assert by_field["y"].old_value == "520500.0"
+    assert by_field["y"].new_value == "640500.0"
+
+    # Also accepts CRS_CLUSTER_AXIS_SWAP_SUSPECT without Polish hint text and deduplicates per borehole
+    custom_findings = [
+        AuditFinding(
+            severity=Severity.WARN,
+            code="CRS_CLUSTER_AXIS_SWAP_SUSPECT",
+            hole_id="BH-SWAP",
+            table="boreholes",
+            row_ref="BH:3",
+            message="Cluster outlier detected.",
+        ),
+        *before_report.findings,
+    ]
+    assert len(propose_axis_swap_changesets(bundle, custom_findings)) == 2
+
+    store.save_changesets(proposed)
+    for cs in proposed:
+        store.approve_changeset(cs.changeset_id, actor="reviewer")
+    apply_project_changesets(store, bundle.project.project_id, actor="reviewer")
+
+    after_report = engine.run(store.load_bundle(bundle.project.project_id))
+    assert after_report.passed_gate is True
+    assert after_report.findings == []
+
+
+def test_propose_unit_scale_propose_approve_apply_resolves_findings(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "unit_scale.sqlite")
+    bundle = DatasetBundle(
+        project=ProjectMeta(
+            project_id="proj-unit-scale",
+            name="Unit Scale Remediation",
+            crs_epsg=2180,
+            depth_unit="m",
+            source_sha256="d" * 64,
+        ),
+        boreholes=[
+            Borehole(
+                hole_id="BH-1",
+                x=520_000.0,
+                y=640_000.0,
+                z_collar=115.0,
+                depth_total=10.0,
+                source_row_ref="BH:1",
+            )
+        ],
+        lithology=[
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=0.0,
+                depth_to=2.0,
+                lith_code="Pd",
+                lith_description="Piasek drobny",
+                source_row_ref="GEOL:1",
+            ),
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=2.0,
+                depth_to=5.0,
+                lith_code="Gp",
+                lith_description="Glina piaszczysta",
+                source_row_ref="GEOL:2",
+            ),
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=500.0,
+                depth_to=1000.0,
+                lith_code="I",
+                lith_description="Ił (błędnie w cm)",
+                source_row_ref="GEOL:3",
+            ),
+        ],
+    )
+    store.save_bundle(bundle, actor="importer")
+
+    engine = QAEngine()
+    before_report = engine.run(bundle)
+    before_codes = {f.code for f in before_report.findings}
+    assert {"UNIT_MISMATCH_SUSPECT", "DEPTH_EXCEEDS_EOH"}.issubset(before_codes)
+    assert before_report.passed_gate is False
+
+    proposed = propose_unit_scale_changesets(bundle, before_report.findings)
+    assert len(proposed) == 2
+    assert all(not cs.approved for cs in proposed)
+    assert all(cs.table == "lithology_intervals" for cs in proposed)
+    assert all(cs.record_key == "GEOL:3" for cs in proposed)
+    assert all("UNIT_MISMATCH_SUSPECT" in cs.reason for cs in proposed)
+
+    by_field = {cs.field_name: cs for cs in proposed}
+    assert by_field["depth_from"].old_value == "500.0"
+    assert by_field["depth_from"].new_value == "5.0"
+    assert by_field["depth_to"].old_value == "1000.0"
+    assert by_field["depth_to"].new_value == "10.0"
+
+    store.save_changesets(proposed)
+    for cs in proposed:
+        store.approve_changeset(cs.changeset_id, actor="reviewer")
+    applied = apply_project_changesets(store, bundle.project.project_id, actor="reviewer")
+    assert len(applied) == 2
+
+    reloaded = store.load_bundle(bundle.project.project_id)
+    assert reloaded.lithology[2].depth_from == 5.0
+    assert reloaded.lithology[2].depth_to == 10.0
+
+    after_report = engine.run(reloaded)
+    assert after_report.passed_gate is True
+    assert after_report.findings == []
+
+
+def test_propose_unit_scale_composite_key_rounding_and_edge_cases() -> None:
+    bundle = DatasetBundle(
+        project=ProjectMeta(project_id="proj-scale-edge", name="Scale Edge", crs_epsg=2180),
+        boreholes=[
+            Borehole(hole_id="BH-1", x=520_000.0, y=640_000.0, z_collar=100.0, depth_total=10.0),
+            Borehole(hole_id="BH-2", x=520_100.0, y=640_100.0, z_collar=100.0, depth_total=10.0),
+            Borehole(hole_id="BH-AMB", x=520_200.0, y=640_200.0, z_collar=100.0, depth_total=10.0),
+        ],
+        lithology=[
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=123.4567,
+                depth_to=456.7891,
+                lith_code="G",
+                source_row_ref="",
+            ),
+            LithologyInterval(
+                hole_id="BH-2",
+                depth_from=0.0,
+                depth_to=250.0,
+                lith_code="Pd",
+                source_row_ref="",
+            ),
+            LithologyInterval(
+                hole_id="BH-AMB",
+                depth_from=0.0,
+                depth_to=1.0,
+                lith_code="G",
+                source_row_ref="",
+            ),
+            LithologyInterval(
+                hole_id="BH-AMB",
+                depth_from=1.0,
+                depth_to=500.0,
+                lith_code="I",
+                source_row_ref="",
+            ),
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=0.0,
+                depth_to=1.0,
+                lith_code="Ps",
+                source_row_ref="DUP:REF",
+            ),
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=1.0,
+                depth_to=2.0,
+                lith_code="Ps",
+                source_row_ref="DUP:REF",
+            ),
+        ],
+    )
+    findings = [
+        AuditFinding(
+            severity=Severity.WARN,
+            code="UNIT_MISMATCH_SUSPECT",
+            hole_id="BH-1",
+            table="lithology_intervals",
+            row_ref="BH-1:123.4567:456.7891",
+            message="Unit mismatch composite key",
+        ),
+        AuditFinding(
+            severity=Severity.WARN,
+            code="UNIT_MISMATCH_SUSPECT",
+            hole_id="BH-2",
+            table="lithology_intervals",
+            row_ref="",
+            message="Unit mismatch single hole fallback",
+        ),
+        AuditFinding(
+            severity=Severity.WARN,
+            code="UNIT_MISMATCH_SUSPECT",
+            hole_id="BH-AMB",
+            table="lithology_intervals",
+            row_ref="",
+            message="Ambiguous without row_ref",
+        ),
+        AuditFinding(
+            severity=Severity.WARN,
+            code="UNIT_MISMATCH_SUSPECT",
+            hole_id="BH-1",
+            table="lithology_intervals",
+            row_ref="DUP:REF",
+            message="Ambiguous duplicate row_ref",
+        ),
+    ]
+
+    proposed = propose_unit_scale_changesets(bundle, findings, factor=0.01)
+    assert len(proposed) == 4
+    by_key_field = {(cs.record_key, cs.field_name): cs for cs in proposed}
+    assert by_key_field[("BH-1:123.4567:456.7891", "depth_from")].new_value == "1.234567"
+    assert by_key_field[("BH-1:123.4567:456.7891", "depth_to")].new_value == "4.567891"
+    assert by_key_field[("BH-2:0.0:250.0", "depth_from")].new_value == "0.0"
+    assert by_key_field[("BH-2:0.0:250.0", "depth_to")].new_value == "2.5"
+
+    approved = [cs.model_copy(update={"approved": True}) for cs in proposed]
+    updated, _ = apply_changesets_to_bundle(bundle, approved)
+    assert updated.lithology[0].depth_from == 1.234567
+    assert updated.lithology[0].depth_to == 4.567891
+    assert updated.lithology[1].depth_to == 2.5
+
+    for bad_factor in (0.0, -0.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            propose_unit_scale_changesets(bundle, findings, factor=bad_factor)
+
+
+def test_propose_eoh_sync_propose_approve_apply_resolves_depth_exceeds_eoh(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "eoh_sync.sqlite")
+    bundle = DatasetBundle(
+        project=ProjectMeta(
+            project_id="proj-eoh-sync",
+            name="EOH Sync Remediation",
+            crs_epsg=2180,
+            source_sha256="e" * 64,
+        ),
+        boreholes=[
+            Borehole(
+                hole_id="BH-1",
+                x=520_000.0,
+                y=640_000.0,
+                z_collar=110.0,
+                depth_total=10.0,
+                source_row_ref="BH:1",
+            )
+        ],
+        lithology=[
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=0.0,
+                depth_to=15.0,
+                lith_code="Pd",
+                lith_description="Piasek",
+                source_row_ref="GEOL:1",
+            )
+        ],
+        samples=[
+            SampleRecord(
+                hole_id="BH-1",
+                sample_id="S-1",
+                depth_from=11.0,
+                depth_to=12.0,
+                source_row_ref="SAMP:1",
+            )
+        ],
+        water_observations=[
+            WaterObservation(
+                hole_id="BH-1",
+                depth_water=13.5,
+                observation_type="STRUCK",
+                source_row_ref="WAT:1",
+            )
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-1",
+                test_type="SPT",
+                depth_from=10.0,
+                depth_to=14.0,
+                source_row_ref="TEST:1",
+            )
+        ],
+    )
+    store.save_bundle(bundle, actor="importer")
+
+    engine = QAEngine()
+    before_report = engine.run(bundle)
+    eoh_findings = [f for f in before_report.findings if f.code == "DEPTH_EXCEEDS_EOH"]
+    assert len(eoh_findings) == 4
+    assert before_report.passed_gate is False
+
+    proposed = propose_eoh_sync_changesets(bundle, before_report.findings)
+    assert len(proposed) == 1
+    cs = proposed[0]
+    assert cs.approved is False
+    assert cs.table == "boreholes"
+    assert cs.record_key == "BH:1"
+    assert cs.field_name == "depth_total"
+    assert cs.old_value == "10.0"
+    assert cs.new_value == "15.0"
+    assert "DEPTH_EXCEEDS_EOH" in cs.reason
+
+    store.save_changesets(proposed)
+    store.approve_changeset(cs.changeset_id, actor="reviewer")
+    applied = apply_project_changesets(store, bundle.project.project_id, actor="reviewer")
+    assert len(applied) == 1
+
+    reloaded = store.load_bundle(bundle.project.project_id)
+    assert reloaded.boreholes[0].depth_total == 15.0
+
+    after_report = engine.run(reloaded)
+    assert after_report.passed_gate is True
+    assert after_report.findings == []
+
+
+def test_propose_eoh_sync_trailing_gap_and_edge_cases() -> None:
+    engine = QAEngine()
+
+    trailing_bundle = DatasetBundle(
+        project=ProjectMeta(project_id="proj-eoh-gap", name="Trailing Gap", crs_epsg=2180),
+        boreholes=[
+            Borehole(
+                hole_id="BH-GAP",
+                x=520_000.0,
+                y=640_000.0,
+                z_collar=110.0,
+                depth_total=10.0,
+                source_row_ref="BH:1",
+            ),
+            Borehole(
+                hole_id="BH-SAMPLE-AT-EOH",
+                x=520_100.0,
+                y=640_100.0,
+                z_collar=110.0,
+                depth_total=10.0,
+                source_row_ref="BH:2",
+            ),
+            Borehole(
+                hole_id="BH-INT-GAP",
+                x=520_200.0,
+                y=640_200.0,
+                z_collar=110.0,
+                depth_total=6.0,
+                source_row_ref="BH:3",
+            ),
+        ],
+        lithology=[
+            LithologyInterval(hole_id="BH-GAP", depth_from=0.0, depth_to=6.0, lith_code="Pd"),
+            LithologyInterval(
+                hole_id="BH-SAMPLE-AT-EOH", depth_from=0.0, depth_to=6.0, lith_code="Pd"
+            ),
+            LithologyInterval(hole_id="BH-INT-GAP", depth_from=0.0, depth_to=2.0, lith_code="Pd"),
+            LithologyInterval(hole_id="BH-INT-GAP", depth_from=3.0, depth_to=6.0, lith_code="Gl"),
+        ],
+        samples=[
+            SampleRecord(
+                hole_id="BH-SAMPLE-AT-EOH",
+                sample_id="S-1",
+                depth_from=5.0,
+                depth_to=10.0,
+            )
+        ],
+    )
+    report = engine.run(trailing_bundle)
+    # Remove SAMPLE_OUTSIDE_LITHOLOGY to isolate INTERVAL_GAP proposals
+    gap_findings = [f for f in report.findings if f.code == "INTERVAL_GAP"]
+    assert len(gap_findings) == 3
+
+    proposed = propose_eoh_sync_changesets(trailing_bundle, gap_findings)
+    assert len(proposed) == 1
+    assert proposed[0].record_key == "BH:1"
+    assert proposed[0].old_value == "10.0"
+    assert proposed[0].new_value == "6.0"
+
+    approved = [proposed[0].model_copy(update={"approved": True})]
+    updated, _ = apply_changesets_to_bundle(trailing_bundle, approved)
+    updated_bh_gap = next(bh for bh in updated.boreholes if bh.hole_id == "BH-GAP")
+    assert updated_bh_gap.depth_total == 6.0
+    assert not any(
+        f.code == "INTERVAL_GAP" and f.hole_id == "BH-GAP"
+        for f in engine.run(updated).findings
+    )
+
+    # Ambiguous duplicate borehole hole_id in dirty bundle (BH-01) is skipped safely,
+    # while unique BH-02 (BH:4) is proposed cleanly.
+    dirty = build_dirty_bundle()
+    dirty_eoh_findings = [f for f in engine.run(dirty).findings if f.code == "DEPTH_EXCEEDS_EOH"]
+    assert {f.hole_id for f in dirty_eoh_findings} == {"BH-01", "BH-02"}
+    dirty_eoh_proposals = propose_eoh_sync_changesets(dirty, dirty_eoh_findings)
+    assert [(cs.record_key, cs.old_value, cs.new_value) for cs in dirty_eoh_proposals] == [
+        ("BH:4", "8.0", "80.0")
+    ]

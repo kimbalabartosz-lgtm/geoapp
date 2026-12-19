@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from geobridge.models import (
@@ -14,10 +14,12 @@ from geobridge.models import (
     Borehole,
     ChangeSet,
     DatasetBundle,
+    InSituTest,
     LithologyInterval,
     ProjectMeta,
     SampleRecord,
     Severity,
+    WaterObservation,
 )
 from geobridge.qa.engine import QARunReport
 
@@ -70,6 +72,29 @@ CREATE TABLE IF NOT EXISTS sample_records (
     depth_from REAL NOT NULL,
     depth_to REAL NOT NULL,
     sample_type TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    source_row_ref TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS water_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES project_meta(project_id) ON DELETE CASCADE,
+    hole_id TEXT NOT NULL,
+    depth_water REAL NOT NULL,
+    observation_type TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    source_row_ref TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS insitu_tests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES project_meta(project_id) ON DELETE CASCADE,
+    hole_id TEXT NOT NULL,
+    test_type TEXT NOT NULL,
+    depth_from REAL NOT NULL,
+    depth_to REAL NOT NULL,
+    value_summary TEXT NOT NULL,
     notes TEXT NOT NULL,
     source_row_ref TEXT NOT NULL
 );
@@ -134,6 +159,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_bh_project_hole ON boreholes(project_id, hole_id);
 CREATE INDEX IF NOT EXISTS idx_lith_project_hole ON lithology_intervals(project_id, hole_id);
 CREATE INDEX IF NOT EXISTS idx_samp_project_hole ON sample_records(project_id, hole_id);
+CREATE INDEX IF NOT EXISTS idx_water_project_hole ON water_observations(project_id, hole_id);
+CREATE INDEX IF NOT EXISTS idx_insitu_project_hole ON insitu_tests(project_id, hole_id);
 CREATE INDEX IF NOT EXISTS idx_findings_project_run ON audit_findings(project_id, run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_project ON audit_runs(project_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_changesets_project ON changesets(project_id, approved);
@@ -228,6 +255,8 @@ class SQLiteStore:
                     "boreholes": len(bundle.boreholes),
                     "lithology": len(bundle.lithology),
                     "samples": len(bundle.samples),
+                    "water_observations": len(bundle.water_observations),
+                    "insitu_tests": len(bundle.insitu_tests),
                 }
             ),
             reason=f"Import z pliku {proj.source_file or 'in-memory'}",
@@ -265,6 +294,8 @@ class SQLiteStore:
             conn.execute("DELETE FROM boreholes WHERE project_id = ?", (proj.project_id,))
             conn.execute("DELETE FROM lithology_intervals WHERE project_id = ?", (proj.project_id,))
             conn.execute("DELETE FROM sample_records WHERE project_id = ?", (proj.project_id,))
+            conn.execute("DELETE FROM water_observations WHERE project_id = ?", (proj.project_id,))
+            conn.execute("DELETE FROM insitu_tests WHERE project_id = ?", (proj.project_id,))
 
             conn.executemany(
                 """
@@ -298,16 +329,16 @@ class SQLiteStore:
                 [
                     (
                         proj.project_id,
-                        l.hole_id,
-                        l.depth_from,
-                        l.depth_to,
-                        l.lith_code,
-                        l.lith_description,
-                        l.moisture_state,
-                        l.consistency,
-                        l.source_row_ref,
+                        itv.hole_id,
+                        itv.depth_from,
+                        itv.depth_to,
+                        itv.lith_code,
+                        itv.lith_description,
+                        itv.moisture_state,
+                        itv.consistency,
+                        itv.source_row_ref,
                     )
-                    for l in bundle.lithology
+                    for itv in bundle.lithology
                 ],
             )
 
@@ -330,6 +361,49 @@ class SQLiteStore:
                         s.source_row_ref,
                     )
                     for s in bundle.samples
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT INTO water_observations (
+                    project_id, hole_id, depth_water, observation_type,
+                    observed_at, notes, source_row_ref
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        proj.project_id,
+                        w.hole_id,
+                        w.depth_water,
+                        w.observation_type,
+                        w.observed_at,
+                        w.notes,
+                        w.source_row_ref,
+                    )
+                    for w in bundle.water_observations
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT INTO insitu_tests (
+                    project_id, hole_id, test_type, depth_from, depth_to,
+                    value_summary, notes, source_row_ref
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        proj.project_id,
+                        t.hole_id,
+                        t.test_type,
+                        t.depth_from,
+                        t.depth_to,
+                        t.value_summary,
+                        t.notes,
+                        t.source_row_ref,
+                    )
+                    for t in bundle.insitu_tests
                 ],
             )
 
@@ -393,11 +467,44 @@ class SQLiteStore:
                 )
             ]
 
+            water_observations = [
+                WaterObservation(
+                    hole_id=r["hole_id"],
+                    depth_water=r["depth_water"],
+                    observation_type=r["observation_type"],
+                    observed_at=r["observed_at"],
+                    notes=r["notes"],
+                    source_row_ref=r["source_row_ref"],
+                )
+                for r in conn.execute(
+                    "SELECT * FROM water_observations WHERE project_id = ? ORDER BY id",
+                    (project_id,),
+                )
+            ]
+
+            insitu_tests = [
+                InSituTest(
+                    hole_id=r["hole_id"],
+                    test_type=r["test_type"],
+                    depth_from=r["depth_from"],
+                    depth_to=r["depth_to"],
+                    value_summary=r["value_summary"],
+                    notes=r["notes"],
+                    source_row_ref=r["source_row_ref"],
+                )
+                for r in conn.execute(
+                    "SELECT * FROM insitu_tests WHERE project_id = ? ORDER BY id",
+                    (project_id,),
+                )
+            ]
+
         return DatasetBundle(
             project=project,
             boreholes=boreholes,
             lithology=lithology,
             samples=samples,
+            water_observations=water_observations,
+            insitu_tests=insitu_tests,
         )
 
     def list_projects(self) -> list[ProjectMeta]:
@@ -668,7 +775,7 @@ class SQLiteStore:
         changeset_ids: Iterable[str],
         applied_at: datetime | None = None,
     ) -> None:
-        ts = (applied_at or datetime.now(timezone.utc)).isoformat()
+        ts = (applied_at or datetime.now(UTC)).isoformat()
         rows = [(ts, cid) for cid in changeset_ids]
         with self._connect() as conn:
             conn.executemany(

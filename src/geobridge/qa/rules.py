@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from statistics import median
 
 from geobridge.models import (
     POLISH_CRS_BOUNDS,
     AuditFinding,
+    Borehole,
     DatasetBundle,
     LithologyInterval,
     Severity,
@@ -14,12 +17,68 @@ from geobridge.models import (
 CONTROL_CHARS = {chr(code) for code in range(0, 32) if code not in (9, 10, 13)} | {chr(127)}
 MOJIBAKE_MARKERS = ("Ã", "Å", "Ä", "Â", "\ufffd")
 
+KNOWN_LITHOLOGY_CODES: frozenset[str] = frozenset(
+    {
+        # PN-B-02480 / polskie symbole gruntów i skał
+        "G",
+        "GP",
+        "GZ",
+        "GΠ",
+        "GPZ",
+        "GL",
+        "PG",
+        "PS",
+        "PD",
+        "PR",
+        "PO",
+        "Ż",
+        "ŻG",
+        "Z",
+        "ZG",
+        "I",
+        "IP",
+        "IS",
+        "IΠ",
+        "IL",
+        "PY",
+        "Π",
+        "ΠP",
+        "N",
+        "NB",
+        "NN",
+        "NM",
+        "T",
+        "GB",
+        "K",
+        "KW",
+        "R",
+        "KO",
+        "W",
+        "M",
+        # PN-EN ISO 14688 (symbole międzynarodowe)
+        "SA",
+        "SI",
+        "CL",
+        "GR",
+        "CO",
+        "BO",
+        "OR",
+        "PT",
+        "MG",
+        "F",
+        "S",
+        "C",
+    }
+)
+
 
 @dataclass(frozen=True)
 class QAOptions:
     gap_tolerance_m: float = 0.05
     depth_epsilon_m: float = 1e-6
     unit_mismatch_ratio: float = 20.0
+    cluster_outlier_m: float = 80_000.0
+    cluster_swap_match_m: float = 30_000.0
 
 
 def _unit_scale(bundle: DatasetBundle) -> float:
@@ -125,6 +184,79 @@ def rule_crs_out_of_bounds(bundle: DatasetBundle, _: QAOptions) -> list[AuditFin
     return findings
 
 
+def rule_crs_cluster_axis_swap(bundle: DatasetBundle, opts: QAOptions) -> list[AuditFinding]:
+    """Wykrywa zamianę osi X/Y w części wspólnej EPSG:2180 przez porównanie z medianą innych otworów."""
+    findings: list[AuditFinding] = []
+    default_epsg = bundle.project.crs_epsg
+    by_epsg: dict[int, list[Borehole]] = defaultdict(list)
+
+    for bh in bundle.boreholes:
+        if bh.x is None or bh.y is None:
+            continue
+        epsg = bh.crs_epsg if bh.crs_epsg is not None else default_epsg
+        bounds = POLISH_CRS_BOUNDS.get(epsg)
+        if bounds is None:
+            continue
+        min_x, max_x, min_y, max_y = bounds
+        if (min_x <= bh.x <= max_x) and (min_y <= bh.y <= max_y):
+            by_epsg[epsg].append(bh)
+
+    for epsg, group in by_epsg.items():
+        if len(group) < 3:
+            continue
+        for idx, bh in enumerate(group):
+            assert bh.x is not None and bh.y is not None
+            others = [other for j, other in enumerate(group) if j != idx]
+            med_x = median(o.x for o in others if o.x is not None)
+            med_y = median(o.y for o in others if o.y is not None)
+            dist_orig = math.hypot(bh.x - med_x, bh.y - med_y)
+            dist_swapped = math.hypot(bh.y - med_x, bh.x - med_y)
+            if dist_orig > opts.cluster_outlier_m and dist_swapped < opts.cluster_swap_match_m:
+                findings.append(
+                    AuditFinding(
+                        severity=Severity.WARN,
+                        code="CRS_CLUSTER_AXIS_SWAP_SUSPECT",
+                        hole_id=bh.hole_id,
+                        table="boreholes",
+                        row_ref=bh.source_row_ref,
+                        message=(
+                            f"Otwór {bh.hole_id} (EPSG:{epsg}) jest oddalony o {dist_orig / 1000.0:.1f} km "
+                            f"od skupiska projektu, a po zamianie osi X/Y odległość spada do {dist_swapped / 1000.0:.1f} km. "
+                            "Wykryto możliwą zamianę osi X/Y."
+                        ),
+                        suggested_fix="Zweryfikuj kolejność X/Y dla tego otworu lub użyj propose-axis-swap.",
+                    )
+                )
+    return findings
+
+
+def rule_elevation_plausibility(bundle: DatasetBundle, _: QAOptions) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    default_epsg = bundle.project.crs_epsg
+    for bh in bundle.boreholes:
+        if bh.z_collar is None:
+            continue
+        epsg = bh.crs_epsg if bh.crs_epsg is not None else default_epsg
+        if epsg not in POLISH_CRS_BOUNDS:
+            continue
+        if bh.z_collar < -5.0 or bh.z_collar > 2500.0:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.WARN,
+                    code="ELEVATION_OUT_OF_RANGE",
+                    hole_id=bh.hole_id,
+                    table="boreholes",
+                    row_ref=bh.source_row_ref,
+                    message=(
+                        f"Otwór {bh.hole_id}: rzędna terenu z_collar={bh.z_collar} wykracza poza "
+                        "typowy zakres dla Polski (-5..2500 m n.p.m.)."
+                    ),
+                    suggested_fix="Sprawdź jednostkę rzędnej lub mapowanie kolumny z_collar.",
+                )
+            )
+    return findings
+
+
 def rule_depth_negative_or_zero(bundle: DatasetBundle, opts: QAOptions) -> list[AuditFinding]:
     findings: list[AuditFinding] = []
     eps = opts.depth_epsilon_m * _unit_scale(bundle)
@@ -182,6 +314,34 @@ def rule_depth_negative_or_zero(bundle: DatasetBundle, opts: QAOptions) -> list[
                     suggested_fix="Popraw głębokości próbki przed eksportem.",
                 )
             )
+
+    for obs in bundle.water_observations:
+        if obs.depth_water < 0.0:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.ERROR,
+                    code="DEPTH_NEGATIVE_OR_ZERO",
+                    hole_id=obs.hole_id,
+                    table="water_observations",
+                    row_ref=obs.source_row_ref,
+                    message=f"Obserwacja wody ({obs.depth_water}) w {obs.hole_id}: ujemna głębokość.",
+                    suggested_fix="Popraw głębokość zwierciadła wody na wartość >= 0.",
+                )
+            )
+
+    for test in bundle.insitu_tests:
+        if test.depth_from < 0.0 or test.depth_to < test.depth_from:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.ERROR,
+                    code="DEPTH_NEGATIVE_OR_ZERO",
+                    hole_id=test.hole_id,
+                    table="insitu_tests",
+                    row_ref=test.source_row_ref,
+                    message=f"Badanie {test.test_type} ({test.depth_from}-{test.depth_to}): nieprawidłowy zakres głębokości.",
+                    suggested_fix="Popraw głębokości badania polowego.",
+                )
+            )
     return findings
 
 
@@ -219,6 +379,36 @@ def rule_depth_exceeds_eoh(bundle: DatasetBundle, opts: QAOptions) -> list[Audit
                     row_ref=sample.source_row_ref,
                     message=f"Próbka {sample.sample_id} ({sample.depth_to}) przekracza głębokość końcową otworu ({eoh}).",
                     suggested_fix="Zweryfikuj głębokość poboru próbki lub depth_total otworu.",
+                )
+            )
+
+    for obs in bundle.water_observations:
+        eoh = eoh_by_hole.get(obs.hole_id)
+        if eoh is not None and obs.depth_water > eoh + eps:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.ERROR,
+                    code="DEPTH_EXCEEDS_EOH",
+                    hole_id=obs.hole_id,
+                    table="water_observations",
+                    row_ref=obs.source_row_ref,
+                    message=f"Zwierciadło wody ({obs.depth_water}) przekracza głębokość końcową otworu ({eoh}).",
+                    suggested_fix="Zweryfikuj głębokość wody lub depth_total otworu.",
+                )
+            )
+
+    for test in bundle.insitu_tests:
+        eoh = eoh_by_hole.get(test.hole_id)
+        if eoh is not None and test.depth_to > eoh + eps:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.ERROR,
+                    code="DEPTH_EXCEEDS_EOH",
+                    hole_id=test.hole_id,
+                    table="insitu_tests",
+                    row_ref=test.source_row_ref,
+                    message=f"Badanie {test.test_type} ({test.depth_to}) przekracza głębokość końcową otworu ({eoh}).",
+                    suggested_fix="Zweryfikuj głębokość badania lub depth_total otworu.",
                 )
             )
     return findings
@@ -317,6 +507,52 @@ def rule_interval_gap(bundle: DatasetBundle, opts: QAOptions) -> list[AuditFindi
                         f"od {furthest.depth_to} do głębokości końcowej {eoh}."
                     ),
                     suggested_fix="Uzupełnij brakującą warstwę spągową lub zweryfikuj depth_total.",
+                )
+            )
+    return findings
+
+
+def rule_sample_outside_lithology(bundle: DatasetBundle, opts: QAOptions) -> list[AuditFinding]:
+    """Sprawdza, czy próbki mieszczą się w opisanych interwałach litologicznych danego otworu."""
+    findings: list[AuditFinding] = []
+    eps = opts.depth_epsilon_m * _unit_scale(bundle)
+    by_hole: dict[str, list[LithologyInterval]] = defaultdict(list)
+    for interval in bundle.lithology:
+        if interval.depth_to > interval.depth_from:
+            by_hole[interval.hole_id].append(interval)
+
+    merged_by_hole: dict[str, list[tuple[float, float]]] = {}
+    for hole_id, intervals in by_hole.items():
+        ordered = sorted(intervals, key=lambda x: (x.depth_from, x.depth_to))
+        merged: list[tuple[float, float]] = []
+        for itv in ordered:
+            if not merged or itv.depth_from > merged[-1][1] + eps:
+                merged.append((itv.depth_from, itv.depth_to))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], itv.depth_to))
+        merged_by_hole[hole_id] = merged
+
+    for sample in bundle.samples:
+        spans = merged_by_hole.get(sample.hole_id)
+        if not spans:
+            continue
+        covered = any(
+            start - eps <= sample.depth_from and sample.depth_to <= end + eps
+            for start, end in spans
+        )
+        if not covered:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.WARN,
+                    code="SAMPLE_OUTSIDE_LITHOLOGY",
+                    hole_id=sample.hole_id,
+                    table="sample_records",
+                    row_ref=sample.source_row_ref,
+                    message=(
+                        f"Próbka {sample.sample_id} ({sample.depth_from}-{sample.depth_to}) "
+                        f"w {sample.hole_id} nie mieści się w żadnym opisanym interwale litologicznym."
+                    ),
+                    suggested_fix="Uzupełnij brakującą warstwę litologiczną lub skoryguj głębokość próbki.",
                 )
             )
     return findings
@@ -422,6 +658,34 @@ def rule_orphan_child_record(bundle: DatasetBundle, _: QAOptions) -> list[AuditF
                     suggested_fix="Dodaj otwór do tabeli boreholes lub popraw hole_id.",
                 )
             )
+
+    for obs in bundle.water_observations:
+        if obs.hole_id not in known_holes:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.ERROR,
+                    code="ORPHAN_CHILD_RECORD",
+                    hole_id=obs.hole_id,
+                    table="water_observations",
+                    row_ref=obs.source_row_ref,
+                    message=f"Obserwacja wody wskazuje na nieistniejący otwór: {obs.hole_id}.",
+                    suggested_fix="Dodaj otwór do tabeli boreholes lub popraw hole_id.",
+                )
+            )
+
+    for test in bundle.insitu_tests:
+        if test.hole_id not in known_holes:
+            findings.append(
+                AuditFinding(
+                    severity=Severity.ERROR,
+                    code="ORPHAN_CHILD_RECORD",
+                    hole_id=test.hole_id,
+                    table="insitu_tests",
+                    row_ref=test.source_row_ref,
+                    message=f"Badanie {test.test_type} wskazuje na nieistniejący otwór: {test.hole_id}.",
+                    suggested_fix="Dodaj otwór do tabeli boreholes lub popraw hole_id.",
+                )
+            )
     return findings
 
 
@@ -517,16 +781,78 @@ def rule_encoding_or_ctrl_chars(bundle: DatasetBundle, _: QAOptions) -> list[Aud
                         suggested_fix="Zapisz plik wejściowy w UTF-8 i usuń znaki sterujące.",
                     )
                 )
+
+    for obs in bundle.water_observations:
+        for field_name, val in (("observed_at", obs.observed_at), ("notes", obs.notes)):
+            issue = _find_bad_text(val)
+            if issue:
+                findings.append(
+                    AuditFinding(
+                        severity=Severity.ERROR,
+                        code="ENCODING_OR_CTRL_CHARS",
+                        hole_id=obs.hole_id,
+                        table="water_observations",
+                        row_ref=obs.source_row_ref,
+                        message=f"Pole {field_name} zawiera {issue}.",
+                        suggested_fix="Zapisz plik wejściowy w UTF-8 i usuń znaki sterujące.",
+                    )
+                )
+
+    for test in bundle.insitu_tests:
+        for field_name, val in (("value_summary", test.value_summary), ("notes", test.notes)):
+            issue = _find_bad_text(val)
+            if issue:
+                findings.append(
+                    AuditFinding(
+                        severity=Severity.ERROR,
+                        code="ENCODING_OR_CTRL_CHARS",
+                        hole_id=test.hole_id,
+                        table="insitu_tests",
+                        row_ref=test.source_row_ref,
+                        message=f"Pole {field_name} zawiera {issue}.",
+                        suggested_fix="Zapisz plik wejściowy w UTF-8 i usuń znaki sterujące.",
+                    )
+                )
+    return findings
+
+
+def rule_lith_code_unknown(bundle: DatasetBundle, _: QAOptions) -> list[AuditFinding]:
+    """Opcjonalna reguła (INFO) sprawdzająca kod litologii wg PN-B-02480 i ISO 14688."""
+    findings: list[AuditFinding] = []
+    for interval in bundle.lithology:
+        raw = interval.lith_code.strip()
+        if not raw:
+            continue
+        # Akceptuj kody złożone (np. "Ps/G", "G+Ps") jeśli wszystkie tokeny są znane
+        parts = [p.strip().upper() for p in raw.replace("+", "/").split("/") if p.strip()]
+        if not parts or any(p not in KNOWN_LITHOLOGY_CODES for p in parts):
+            findings.append(
+                AuditFinding(
+                    severity=Severity.INFO,
+                    code="LITH_CODE_UNRECOGNIZED",
+                    hole_id=interval.hole_id,
+                    table="lithology_intervals",
+                    row_ref=interval.source_row_ref,
+                    message=(
+                        f"Kod litologii '{raw}' w {interval.hole_id} "
+                        "nie znajduje się w podstawowym słowniku PN-B-02480 / ISO 14688."
+                    ),
+                    suggested_fix="Zweryfikuj symbol gruntu lub użyj własnego słownika projektu.",
+                )
+            )
     return findings
 
 
 DEFAULT_RULES = (
     rule_bh_missing_coords,
     rule_crs_out_of_bounds,
+    rule_crs_cluster_axis_swap,
+    rule_elevation_plausibility,
     rule_depth_negative_or_zero,
     rule_depth_exceeds_eoh,
     rule_interval_overlap,
     rule_interval_gap,
+    rule_sample_outside_lithology,
     rule_duplicate_hole_id,
     rule_duplicate_sample_id,
     rule_unit_mismatch_suspect,
@@ -534,3 +860,5 @@ DEFAULT_RULES = (
     rule_empty_lith_description,
     rule_encoding_or_ctrl_chars,
 )
+
+EXTENDED_RULES = (*DEFAULT_RULES, rule_lith_code_unknown)

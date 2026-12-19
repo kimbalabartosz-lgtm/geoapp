@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 from collections.abc import Iterable, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -157,7 +157,7 @@ def render_ags4_text(
     depth_unit = proj.depth_unit
     depth_type = "2DP" if depth_unit == "m" else "U"
     fixed_dp = 2 if depth_unit == "m" else None
-    issue_date = datetime.now(timezone.utc).date().isoformat()
+    issue_date = datetime.now(UTC).date().isoformat()
 
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, quoting=csv.QUOTE_ALL, lineterminator="\r\n")

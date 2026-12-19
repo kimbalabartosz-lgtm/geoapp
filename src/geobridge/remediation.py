@@ -55,17 +55,92 @@ def _find_unique_borehole(
     return None
 
 
+def _find_unique_borehole_for_finding(
+    boreholes: Sequence[Borehole],
+    finding: AuditFinding,
+) -> Borehole | None:
+    if finding.table == "boreholes":
+        return _find_unique_borehole(boreholes, finding)
+
+    if finding.hole_id:
+        matches = [bh for bh in boreholes if bh.hole_id == finding.hole_id]
+        return matches[0] if len(matches) == 1 else None
+
+    return None
+
+
+def _find_unique_lithology(
+    lithology: Sequence[LithologyInterval],
+    finding: AuditFinding,
+) -> LithologyInterval | None:
+    if finding.row_ref:
+        matches = [itv for itv in lithology if itv.source_row_ref == finding.row_ref]
+        if not matches:
+            matches = [
+                itv
+                for itv in lithology
+                if f"{itv.hole_id}:{itv.depth_from}:{itv.depth_to}" == finding.row_ref
+            ]
+        if len(matches) > 1 and finding.hole_id:
+            matches = [itv for itv in matches if itv.hole_id == finding.hole_id]
+        return matches[0] if len(matches) == 1 else None
+
+    if finding.hole_id:
+        matches = [itv for itv in lithology if itv.hole_id == finding.hole_id]
+        return matches[0] if len(matches) == 1 else None
+
+    return None
+
+
+def _resolve_record_key(
+    records: Sequence[_ModelT],
+    target: _ModelT,
+    candidates: Sequence[str],
+    matcher: Callable[[_ModelT, str], bool],
+) -> str | None:
+    for key in candidates:
+        if not key:
+            continue
+        matched = [rec for rec in records if matcher(rec, key)]
+        if len(matched) == 1 and matched[0] is target:
+            return key
+    return None
+
+
 def _resolve_borehole_record_key(
     boreholes: Sequence[Borehole],
     target: Borehole,
 ) -> str | None:
     # Prefer source_row_ref when unique so duplicate hole_ids can still be targeted unambiguously.
-    candidates = [key for key in (target.source_row_ref, target.hole_id) if key]
-    for key in candidates:
-        matched = [bh for bh in boreholes if _matches_borehole_key(bh, key)]
-        if len(matched) == 1 and matched[0] is target:
-            return key
-    return None
+    return _resolve_record_key(
+        boreholes,
+        target,
+        (target.source_row_ref, target.hole_id),
+        _matches_borehole_key,
+    )
+
+
+def _resolve_lithology_record_key(
+    lithology: Sequence[LithologyInterval],
+    target: LithologyInterval,
+) -> str | None:
+    composite = f"{target.hole_id}:{target.depth_from}:{target.depth_to}"
+    return _resolve_record_key(
+        lithology,
+        target,
+        (target.source_row_ref, composite),
+        _matches_lithology_key,
+    )
+
+
+def _max_child_depth(bundle: DatasetBundle, hole_id: str) -> float | None:
+    depths: list[float] = [
+        *(itv.depth_to for itv in bundle.lithology if itv.hole_id == hole_id),
+        *(smp.depth_to for smp in bundle.samples if smp.hole_id == hole_id),
+        *(obs.depth_water for obs in bundle.water_observations if obs.hole_id == hole_id),
+        *(tst.depth_to for tst in bundle.insitu_tests if tst.hole_id == hole_id),
+    ]
+    return max(depths) if depths else None
 
 
 def _allows_none(annotation: object) -> bool:
@@ -109,11 +184,16 @@ def _update_matching_record(
     records: list[_ModelT],
     matcher: Callable[[_ModelT, str], bool],
     cs: ChangeSet,
+    initial_records: Sequence[_ModelT] | None = None,
 ) -> None:
     if not cs.record_key.strip():
         raise ValueError(f"ChangeSet {cs.changeset_id}: pusty record_key.")
 
     matching_indices = [idx for idx, rec in enumerate(records) if matcher(rec, cs.record_key)]
+    if not matching_indices and initial_records is not None:
+        matching_indices = [
+            idx for idx, rec in enumerate(initial_records) if matcher(rec, cs.record_key)
+        ]
     if not matching_indices:
         raise ValueError(
             f"ChangeSet {cs.changeset_id}: nie znaleziono rekordu '{cs.record_key}' w tabeli '{cs.table}'."
@@ -160,14 +240,17 @@ def propose_axis_swap_changesets(
     bundle: DatasetBundle,
     findings: Sequence[AuditFinding],
 ) -> list[ChangeSet]:
-    """Propose unapproved X/Y axis-swap ChangeSets from CRS_OUT_OF_BOUNDS findings."""
+    """Propose unapproved X/Y axis-swap ChangeSets from CRS_OUT_OF_BOUNDS and CRS_CLUSTER_AXIS_SWAP_SUSPECT findings."""
     proposals: list[ChangeSet] = []
     seen_record_keys: set[str] = set()
 
     for finding in findings:
-        if finding.code != "CRS_OUT_OF_BOUNDS" or finding.table != "boreholes":
+        if finding.table != "boreholes":
             continue
-        if "zamianę osi" not in finding.message.lower():
+        if finding.code == "CRS_OUT_OF_BOUNDS":
+            if "zamianę osi" not in finding.message.lower():
+                continue
+        elif finding.code != "CRS_CLUSTER_AXIS_SWAP_SUSPECT":
             continue
 
         bh = _find_unique_borehole(bundle.boreholes, finding)
@@ -208,6 +291,118 @@ def propose_axis_swap_changesets(
     return proposals
 
 
+def propose_unit_scale_changesets(
+    bundle: DatasetBundle,
+    findings: Sequence[AuditFinding],
+    *,
+    factor: float = 0.01,
+) -> list[ChangeSet]:
+    """Propose unapproved depth scaling ChangeSets from UNIT_MISMATCH_SUSPECT findings."""
+    if not math.isfinite(factor) or factor <= 0.0:
+        raise ValueError(f"Nieprawidłowy mnożnik skali głębokości: {factor}.")
+
+    proposals: list[ChangeSet] = []
+    seen_record_keys: set[str] = set()
+
+    for finding in findings:
+        if finding.code != "UNIT_MISMATCH_SUSPECT" or finding.table != "lithology_intervals":
+            continue
+
+        itv = _find_unique_lithology(bundle.lithology, finding)
+        if itv is None:
+            continue
+
+        record_key = _resolve_lithology_record_key(bundle.lithology, itv)
+        if record_key is None or record_key in seen_record_keys:
+            continue
+        seen_record_keys.add(record_key)
+
+        new_from = round(itv.depth_from * factor, 6) + 0.0
+        new_to = round(itv.depth_to * factor, 6) + 0.0
+        reason = (
+            f"[{finding.code}] Przeskalowanie głębokości interwału (x{factor}) "
+            f"dla otworu {itv.hole_id}: {finding.message}"
+        )
+        proposals.extend(
+            [
+                ChangeSet(
+                    project_id=bundle.project.project_id,
+                    table="lithology_intervals",
+                    record_key=record_key,
+                    field_name="depth_from",
+                    old_value=str(itv.depth_from),
+                    new_value=str(new_from),
+                    reason=reason,
+                    approved=False,
+                ),
+                ChangeSet(
+                    project_id=bundle.project.project_id,
+                    table="lithology_intervals",
+                    record_key=record_key,
+                    field_name="depth_to",
+                    old_value=str(itv.depth_to),
+                    new_value=str(new_to),
+                    reason=reason,
+                    approved=False,
+                ),
+            ]
+        )
+
+    return proposals
+
+
+def propose_eoh_sync_changesets(
+    bundle: DatasetBundle,
+    findings: Sequence[AuditFinding],
+) -> list[ChangeSet]:
+    """Propose unapproved borehole depth_total sync ChangeSets from DEPTH_EXCEEDS_EOH and trailing INTERVAL_GAP findings."""
+    proposals: list[ChangeSet] = []
+    seen_record_keys: set[str] = set()
+
+    for finding in findings:
+        is_trailing_gap = (
+            finding.code == "INTERVAL_GAP"
+            and "głębokości końcowej" in finding.message.lower()
+        )
+        if finding.code != "DEPTH_EXCEEDS_EOH" and not is_trailing_gap:
+            continue
+
+        bh = _find_unique_borehole_for_finding(bundle.boreholes, finding)
+        if bh is None or bh.depth_total is None:
+            continue
+
+        max_child_depth = _max_child_depth(bundle, bh.hole_id)
+        if max_child_depth is None or max_child_depth <= 0.0:
+            continue
+        if finding.code == "DEPTH_EXCEEDS_EOH" and max_child_depth <= bh.depth_total:
+            continue
+        if max_child_depth == bh.depth_total:
+            continue
+
+        record_key = _resolve_borehole_record_key(bundle.boreholes, bh)
+        if record_key is None or record_key in seen_record_keys:
+            continue
+        seen_record_keys.add(record_key)
+
+        proposals.append(
+            ChangeSet(
+                project_id=bundle.project.project_id,
+                table="boreholes",
+                record_key=record_key,
+                field_name="depth_total",
+                old_value=str(bh.depth_total),
+                new_value=str(max_child_depth),
+                reason=(
+                    f"[{finding.code}] Synchronizacja depth_total otworu {bh.hole_id} "
+                    f"do maksymalnej głębokości rekordów ({max_child_depth}): {finding.message}"
+                ),
+                approved=False,
+            )
+        )
+
+    return proposals
+
+
 def apply_changesets_to_bundle(
     bundle: DatasetBundle,
     changesets: Sequence[ChangeSet],
@@ -232,7 +427,12 @@ def apply_changesets_to_bundle(
         if cs.table == "boreholes":
             _update_matching_record(updated_bundle.boreholes, _matches_borehole_key, cs)
         elif cs.table == "lithology_intervals":
-            _update_matching_record(updated_bundle.lithology, _matches_lithology_key, cs)
+            _update_matching_record(
+                updated_bundle.lithology,
+                _matches_lithology_key,
+                cs,
+                initial_records=bundle.lithology,
+            )
         elif cs.table == "sample_records":
             _update_matching_record(updated_bundle.samples, _matches_sample_key, cs)
         else:

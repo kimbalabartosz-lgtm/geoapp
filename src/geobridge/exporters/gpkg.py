@@ -4,7 +4,7 @@ import sqlite3
 import struct
 import tempfile
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pyproj import CRS, Transformer
@@ -94,6 +94,29 @@ CREATE TABLE sample_records (
     source_row_ref TEXT NOT NULL
 );
 
+CREATE TABLE water_observations (
+    fid INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    hole_id TEXT NOT NULL,
+    depth_water REAL NOT NULL,
+    observation_type TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    source_row_ref TEXT NOT NULL
+);
+
+CREATE TABLE insitu_tests (
+    fid INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    hole_id TEXT NOT NULL,
+    test_type TEXT NOT NULL,
+    depth_from REAL NOT NULL,
+    depth_to REAL NOT NULL,
+    value_summary TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    source_row_ref TEXT NOT NULL
+);
+
 CREATE TABLE audit_findings (
     fid INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT NOT NULL,
@@ -151,6 +174,61 @@ def _to_gis_xy(x: float, y: float, crs: CRS) -> tuple[float, float]:
     return (y, x)
 
 
+def write_text_atomic(
+    output_path: Path,
+    content: str,
+    *,
+    prefix: str = ".geobridge_tmp_",
+    suffix: str = ".tmp",
+) -> Path:
+    """Write UTF-8 text atomically via a sibling temporary file."""
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=out_path.parent,
+        prefix=prefix,
+        suffix=suffix,
+        delete=False,
+    ) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+        tmp_file.write(content)
+    try:
+        tmp_path.replace(out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return out_path
+
+
+class CoordinateProjector:
+    """Reproject canonical (x, y) borehole coordinates to planar (Easting/Lon, Northing/Lat)."""
+
+    def __init__(self, target_epsg: int) -> None:
+        self.target_epsg = target_epsg
+        self.target_crs = CRS.from_epsg(target_epsg)
+        self._crs_cache: dict[int, CRS] = {target_epsg: self.target_crs}
+        self._transformer_cache: dict[int, Transformer] = {}
+
+    def get_crs(self, epsg: int) -> CRS:
+        if epsg not in self._crs_cache:
+            self._crs_cache[epsg] = CRS.from_epsg(epsg)
+        return self._crs_cache[epsg]
+
+    def to_target_xy(self, x: float, y: float, src_epsg: int) -> tuple[float, float]:
+        src_crs = self.get_crs(src_epsg)
+        src_easting, src_northing = _to_gis_xy(x, y, src_crs)
+        if src_epsg == self.target_epsg:
+            return (src_easting, src_northing)
+        if src_epsg not in self._transformer_cache:
+            self._transformer_cache[src_epsg] = Transformer.from_crs(
+                src_crs, self.target_crs, always_xy=True
+            )
+        dst_x, dst_y = self._transformer_cache[src_epsg].transform(src_easting, src_northing)
+        return (float(dst_x), float(dst_y))
+
+
 def _encode_gpkg_point(easting: float, northing: float, srs_id: int) -> bytes:
     """Encode a 2D point into OGC GeoPackage Binary (GP header + WKB Point)."""
     return struct.pack(
@@ -190,9 +268,7 @@ def export_gpkg(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     proj = bundle.project
-    dst_crs = CRS.from_epsg(proj.crs_epsg)
-    crs_cache: dict[int, CRS] = {proj.crs_epsg: dst_crs}
-    transformer_cache: dict[int, Transformer] = {}
+    projector = CoordinateProjector(proj.crs_epsg)
 
     srs_ids: list[int] = [-1, 0, 4326, proj.crs_epsg]
     for bh in bundle.boreholes:
@@ -201,7 +277,7 @@ def export_gpkg(
     unique_srs_ids = list(dict.fromkeys(srs_ids))
     srs_rows = [_resolve_srs_row(srs_id) for srs_id in unique_srs_ids]
 
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
     gis_coords: list[tuple[float, float]] = []
     borehole_rows: list[
@@ -220,20 +296,7 @@ def export_gpkg(
     for bh in bundle.boreholes:
         effective_epsg = bh.crs_epsg if bh.crs_epsg is not None else proj.crs_epsg
         if bh.x is not None and bh.y is not None:
-            if effective_epsg not in crs_cache:
-                crs_cache[effective_epsg] = CRS.from_epsg(effective_epsg)
-            src_crs = crs_cache[effective_epsg]
-            src_easting, src_northing = _to_gis_xy(bh.x, bh.y, src_crs)
-            if effective_epsg != proj.crs_epsg:
-                if effective_epsg not in transformer_cache:
-                    transformer_cache[effective_epsg] = Transformer.from_crs(
-                        src_crs, dst_crs, always_xy=True
-                    )
-                dst_easting, dst_northing = transformer_cache[effective_epsg].transform(
-                    src_easting, src_northing
-                )
-            else:
-                dst_easting, dst_northing = src_easting, src_northing
+            dst_easting, dst_northing = projector.to_target_xy(bh.x, bh.y, effective_epsg)
             gis_coords.append((dst_easting, dst_northing))
             geom_blob: bytes | None = _encode_gpkg_point(
                 dst_easting, dst_northing, proj.crs_epsg
@@ -289,6 +352,33 @@ def export_gpkg(
             sample.source_row_ref,
         )
         for sample in bundle.samples
+    ]
+
+    water_rows = [
+        (
+            proj.project_id,
+            obs.hole_id,
+            obs.depth_water,
+            obs.observation_type,
+            obs.observed_at,
+            obs.notes,
+            obs.source_row_ref,
+        )
+        for obs in bundle.water_observations
+    ]
+
+    insitu_rows = [
+        (
+            proj.project_id,
+            test.hole_id,
+            test.test_type,
+            test.depth_from,
+            test.depth_to,
+            test.value_summary,
+            test.notes,
+            test.source_row_ref,
+        )
+        for test in bundle.insitu_tests
     ]
 
     finding_rows = [
@@ -381,6 +471,30 @@ def export_gpkg(
                             None,
                         ),
                         (
+                            "water_observations",
+                            "attributes",
+                            "water_observations",
+                            f"Water observations for project {proj.name}",
+                            now_iso,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                        (
+                            "insitu_tests",
+                            "attributes",
+                            "insitu_tests",
+                            f"In-situ tests for project {proj.name}",
+                            now_iso,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                        (
                             "audit_findings",
                             "attributes",
                             "audit_findings",
@@ -436,6 +550,26 @@ def export_gpkg(
 
                 conn.executemany(
                     """
+                    INSERT INTO water_observations (
+                        project_id, hole_id, depth_water, observation_type,
+                        observed_at, notes, source_row_ref
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    water_rows,
+                )
+
+                conn.executemany(
+                    """
+                    INSERT INTO insitu_tests (
+                        project_id, hole_id, test_type, depth_from, depth_to,
+                        value_summary, notes, source_row_ref
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    insitu_rows,
+                )
+
+                conn.executemany(
+                    """
                     INSERT INTO audit_findings (
                         project_id, run_id, ruleset_version, schema_version,
                         source_sha256, severity, code, hole_id, table_name,
@@ -459,6 +593,8 @@ def export_gpkg(
             "boreholes": len(borehole_rows),
             "lithology_intervals": len(lith_rows),
             "sample_records": len(sample_rows),
+            "water_observations": len(water_rows),
+            "insitu_tests": len(insitu_rows),
             "audit_findings": len(finding_rows),
         },
     )

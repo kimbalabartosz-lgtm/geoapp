@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from geobridge.models import (
@@ -26,7 +26,7 @@ class QARunReport:
     source_sha256: str
     schema_version: str = SCHEMA_VERSION
     findings: list[AuditFinding] = field(default_factory=list)
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
     def error_count(self) -> int:

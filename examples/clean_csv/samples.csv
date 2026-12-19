@@ -1,0 +1,4 @@
+hole_id;sample_id;depth_from;depth_to;sample_type;notes
+BH-01;S-01;2.0;2.5;NNS;Próbka do badań edometrycznych
+BH-02;S-02;4.0;4.5;D;Próbka okruchowa
+BH-03;S-03;6.0;6.5;W;Próbka wody gruntowej

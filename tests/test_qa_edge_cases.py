@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -14,13 +14,15 @@ from geobridge.models import (
     Borehole,
     ChangeSet,
     DatasetBundle,
+    InSituTest,
     LithologyInterval,
     ProjectMeta,
     SampleRecord,
     Severity,
+    WaterObservation,
 )
 from geobridge.qa.engine import QAEngine, QARunReport
-from geobridge.qa.rules import QAOptions
+from geobridge.qa.rules import EXTENDED_RULES, QAOptions
 from geobridge.storage.sqlite_store import SQLiteStore
 
 
@@ -58,6 +60,8 @@ def _make_bundle(
     boreholes: list[Borehole] | None = None,
     lithology: list[LithologyInterval] | None = None,
     samples: list[SampleRecord] | None = None,
+    water_observations: list[WaterObservation] | None = None,
+    insitu_tests: list[InSituTest] | None = None,
 ) -> DatasetBundle:
     if project_id is None:
         project = ProjectMeta(
@@ -81,6 +85,8 @@ def _make_bundle(
         boreholes=[_make_borehole()] if boreholes is None else boreholes,
         lithology=[] if lithology is None else lithology,
         samples=[] if samples is None else samples,
+        water_observations=[] if water_observations is None else water_observations,
+        insitu_tests=[] if insitu_tests is None else insitu_tests,
     )
 
 
@@ -791,7 +797,7 @@ def test_save_report_and_list_runs_preserves_metadata_and_findings(
             requires_human_approval=False,
         ),
     ]
-    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
     report1 = QARunReport(
         run_id="run-1",
         project_id="proj-report",
@@ -843,7 +849,7 @@ def test_save_report_and_list_runs_preserves_metadata_and_findings(
 
 def test_list_projects_and_delete_project_cascades_cleanly(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "geobridge.sqlite")
-    t0 = datetime(2026, 2, 1, 10, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 2, 1, 10, 0, tzinfo=UTC)
 
     for pid, offset_min in (("proj-old", 0), ("proj-new", 10)):
         proj = ProjectMeta(
@@ -1119,7 +1125,7 @@ def test_resave_bundle_replaces_data_without_wiping_history(tmp_path: Path) -> N
     assert reloaded.project.source_sha256 == "2222" * 16
     assert reloaded.project.created_at == bundle_v1.project.created_at
     assert [b.hole_id for b in reloaded.boreholes] == ["BH-3"]
-    assert [(l.hole_id, l.lith_code) for l in reloaded.lithology] == [("BH-3", "Il")]
+    assert [(itv.hole_id, itv.lith_code) for itv in reloaded.lithology] == [("BH-3", "Il")]
     assert [s.sample_id for s in reloaded.samples] == ["S-NEW"]
 
     # Historical audit_runs, audit_findings, changesets, and audit_log remain intact
@@ -1138,3 +1144,436 @@ def test_resave_bundle_replaces_data_without_wiping_history(tmp_path: Path) -> N
     assert ("reviewer", "APPROVE_CHANGESET") in actors_and_actions
     assert ("qa-lead", "SIGN_OFF") in actors_and_actions
     assert ("importer-v2", "IMPORT_BUNDLE") in actors_and_actions
+
+
+# ---------------------------------------------------------------------------
+# 6. Extended geospatial, elevation, sample-lithology & lith code rules
+# ---------------------------------------------------------------------------
+
+
+def test_crs_cluster_axis_swap_detects_outlier_and_passes_normal_cluster() -> None:
+    engine = QAEngine()
+
+    swapped_bundle = _make_bundle(
+        crs_epsg=2180,
+        boreholes=[
+            _make_borehole(hole_id="BH-1", x=520_000.0, y=640_000.0, source_row_ref="bh:1"),
+            _make_borehole(hole_id="BH-2", x=521_000.0, y=641_000.0, source_row_ref="bh:2"),
+            _make_borehole(hole_id="BH-SWAP", x=640_000.0, y=520_000.0, source_row_ref="bh:3"),
+        ],
+    )
+    swapped_report = engine.run(swapped_bundle)
+    assert swapped_report.passed_gate is True
+    cluster_findings = [
+        f for f in swapped_report.findings if f.code == "CRS_CLUSTER_AXIS_SWAP_SUSPECT"
+    ]
+    assert len(cluster_findings) == 1
+    assert cluster_findings[0].severity == Severity.WARN
+    assert cluster_findings[0].hole_id == "BH-SWAP"
+    assert cluster_findings[0].table == "boreholes"
+
+    normal_bundle = _make_bundle(
+        crs_epsg=2180,
+        boreholes=[
+            _make_borehole(hole_id="BH-1", x=520_000.0, y=640_000.0, source_row_ref="bh:1"),
+            _make_borehole(hole_id="BH-2", x=521_000.0, y=641_000.0, source_row_ref="bh:2"),
+            _make_borehole(hole_id="BH-3", x=519_500.0, y=639_500.0, source_row_ref="bh:3"),
+        ],
+    )
+    normal_report = engine.run(normal_bundle)
+    assert normal_report.passed_gate is True
+    assert normal_report.findings == []
+
+    two_hole_bundle = _make_bundle(
+        crs_epsg=2180,
+        boreholes=[
+            _make_borehole(hole_id="BH-1", x=520_000.0, y=640_000.0, source_row_ref="bh:1"),
+            _make_borehole(hole_id="BH-SWAP", x=640_000.0, y=520_000.0, source_row_ref="bh:2"),
+        ],
+    )
+    assert engine.run(two_hole_bundle).findings == []
+
+
+@pytest.mark.parametrize("z_collar", [-10.0, -5.01, 2500.01, 3000.0])
+def test_elevation_plausibility_warns_when_out_of_range(z_collar: float) -> None:
+    bundle = _make_bundle(boreholes=[_make_borehole(z_collar=z_collar)])
+    report = QAEngine().run(bundle)
+    assert report.passed_gate is True
+    elev_findings = [f for f in report.findings if f.code == "ELEVATION_OUT_OF_RANGE"]
+    assert len(elev_findings) == 1
+    assert elev_findings[0].severity == Severity.WARN
+    assert elev_findings[0].table == "boreholes"
+
+
+@pytest.mark.parametrize("z_collar", [-5.0, 120.0, 2000.0, 2500.0])
+def test_elevation_plausibility_passes_valid_values(z_collar: float) -> None:
+    bundle = _make_bundle(boreholes=[_make_borehole(z_collar=z_collar)])
+    report = QAEngine().run(bundle)
+    assert report.passed_gate is True
+    assert report.findings == []
+
+
+def test_elevation_plausibility_ignores_non_polish_crs() -> None:
+    bundle = _make_bundle(
+        crs_epsg=32633,
+        boreholes=[_make_borehole(x=500_000.0, y=5_800_000.0, z_collar=3000.0)],
+    )
+    assert QAEngine().run(bundle).findings == []
+
+
+def test_sample_outside_lithology_cross_layer_passes_and_gap_or_beyond_warns() -> None:
+    engine = QAEngine()
+
+    contiguous_bundle = _make_bundle(
+        boreholes=[_make_borehole(depth_total=5.0)],
+        lithology=[
+            LithologyInterval(hole_id="BH-1", depth_from=0.0, depth_to=2.0, lith_code="Pd"),
+            LithologyInterval(hole_id="BH-1", depth_from=2.0, depth_to=5.0, lith_code="Gp"),
+        ],
+        samples=[
+            SampleRecord(
+                hole_id="BH-1",
+                sample_id="S-CROSS",
+                depth_from=1.5,
+                depth_to=2.5,
+                source_row_ref="s:1",
+            )
+        ],
+    )
+    assert engine.run(contiguous_bundle).findings == []
+
+    gap_and_beyond_bundle = _make_bundle(
+        boreholes=[_make_borehole(depth_total=7.0)],
+        lithology=[
+            LithologyInterval(hole_id="BH-1", depth_from=0.0, depth_to=2.0, lith_code="Pd"),
+            LithologyInterval(hole_id="BH-1", depth_from=3.0, depth_to=5.0, lith_code="Gp"),
+            LithologyInterval(hole_id="BH-1", depth_from=5.0, depth_to=7.0, lith_code="Il"),
+        ],
+        samples=[
+            SampleRecord(
+                hole_id="BH-1",
+                sample_id="S-GAP",
+                depth_from=2.2,
+                depth_to=2.8,
+                source_row_ref="s:gap",
+            ),
+            SampleRecord(
+                hole_id="BH-1",
+                sample_id="S-SPAN-GAP",
+                depth_from=1.8,
+                depth_to=3.2,
+                source_row_ref="s:span",
+            ),
+        ],
+    )
+    outside_findings = [
+        f
+        for f in engine.run(gap_and_beyond_bundle).findings
+        if f.code == "SAMPLE_OUTSIDE_LITHOLOGY"
+    ]
+    assert len(outside_findings) == 2
+    assert all(f.severity == Severity.WARN for f in outside_findings)
+    assert {f.row_ref for f in outside_findings} == {"s:gap", "s:span"}
+
+    beyond_lith_bundle = _make_bundle(
+        boreholes=[_make_borehole(depth_total=8.0)],
+        lithology=[
+            LithologyInterval(hole_id="BH-1", depth_from=0.0, depth_to=5.0, lith_code="Pd"),
+        ],
+        samples=[
+            SampleRecord(
+                hole_id="BH-1",
+                sample_id="S-BEYOND",
+                depth_from=4.5,
+                depth_to=5.5,
+                source_row_ref="s:beyond",
+            )
+        ],
+    )
+    beyond_findings = [
+        f
+        for f in engine.run(beyond_lith_bundle).findings
+        if f.code == "SAMPLE_OUTSIDE_LITHOLOGY"
+    ]
+    assert len(beyond_findings) == 1
+    assert beyond_findings[0].severity == Severity.WARN
+    assert beyond_findings[0].row_ref == "s:beyond"
+
+
+def test_lith_code_unknown_with_extended_rules_and_valid_codes() -> None:
+    bundle = _make_bundle(
+        boreholes=[_make_borehole(depth_total=6.0)],
+        lithology=[
+            LithologyInterval(hole_id="BH-1", depth_from=0.0, depth_to=1.0, lith_code="Ps"),
+            LithologyInterval(hole_id="BH-1", depth_from=1.0, depth_to=2.0, lith_code="Gp"),
+            LithologyInterval(hole_id="BH-1", depth_from=2.0, depth_to=3.0, lith_code="SA"),
+            LithologyInterval(hole_id="BH-1", depth_from=3.0, depth_to=4.0, lith_code="Ps/G"),
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=4.0,
+                depth_to=5.0,
+                lith_code="",
+                lith_description="Opis bez kodu",
+            ),
+            LithologyInterval(
+                hole_id="BH-1",
+                depth_from=5.0,
+                depth_to=6.0,
+                lith_code="XYZ",
+                source_row_ref="l:xyz",
+            ),
+        ],
+    )
+
+    # Default rules do not emit LITH_CODE_UNRECOGNIZED
+    assert QAEngine().run(bundle).findings == []
+
+    # Extended rules emit INFO LITH_CODE_UNRECOGNIZED only for "XYZ"
+    ext_report = QAEngine(rules=EXTENDED_RULES).run(bundle)
+    assert ext_report.passed_gate is True
+    assert ext_report.info_count == 1
+    assert ext_report.warn_count == 0
+    assert ext_report.error_count == 0
+    assert len(ext_report.findings) == 1
+    finding = ext_report.findings[0]
+    assert finding.code == "LITH_CODE_UNRECOGNIZED"
+    assert finding.severity == Severity.INFO
+    assert finding.row_ref == "l:xyz"
+    assert "XYZ" in finding.message
+
+
+# ---------------------------------------------------------------------------
+# 7. WaterObservation & InSituTest models, QA rules & SQLiteStore
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_water_observation_and_insitu_test_reject_non_finite_floats(bad_value: float) -> None:
+    with pytest.raises(ValidationError):
+        WaterObservation.model_validate({"hole_id": "BH-1", "depth_water": bad_value})
+
+    for field_name in ("depth_from", "depth_to"):
+        with pytest.raises(ValidationError):
+            InSituTest.model_validate(
+                {
+                    "hole_id": "BH-1",
+                    "test_type": "CPT",
+                    "depth_from": 0.0,
+                    "depth_to": 5.0,
+                    field_name: bad_value,
+                }
+            )
+
+
+def test_water_observation_and_insitu_test_sqlite_round_trip_and_fk_cascade(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "water_insitu.sqlite")
+    bundle = _make_bundle(
+        project_id="proj-hydro-insitu",
+        boreholes=[_make_borehole(hole_id="BH-1", depth_total=20.0)],
+        water_observations=[
+            WaterObservation(
+                hole_id="BH-1",
+                depth_water=2.4,
+                observation_type="STRUCK",
+                observed_at="2026-03-01T08:30:00",
+                notes="Nawiercono w piaskach",
+                source_row_ref="WAT:1",
+            ),
+            WaterObservation(
+                hole_id="BH-1",
+                depth_water=1.8,
+                observation_type="STABILIZED",
+                observed_at="2026-03-01T09:00:00",
+                notes="Poziom ustalony",
+                source_row_ref="WAT:2",
+            ),
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-1",
+                test_type="CPT",
+                depth_from=0.0,
+                depth_to=12.5,
+                value_summary="qc_avg=8.2 MPa",
+                notes="Sonda stożkowa",
+                source_row_ref="TEST:1",
+            ),
+            InSituTest(
+                hole_id="BH-1",
+                test_type="SPT",
+                depth_from=15.0,
+                depth_to=15.45,
+                value_summary="N30=18",
+                notes="W glinie",
+                source_row_ref="TEST:2",
+            ),
+        ],
+    )
+    store.save_bundle(bundle, actor="importer")
+
+    reloaded = store.load_bundle(bundle.project.project_id)
+    assert reloaded.water_observations == bundle.water_observations
+    assert reloaded.insitu_tests == bundle.insitu_tests
+
+    # Foreign key enforcement rejects orphaned water_observations and insitu_tests inserts
+    with store._connect() as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO water_observations "
+                "(project_id, hole_id, depth_water, observation_type, observed_at, notes, source_row_ref) "
+                "VALUES ('missing-pid', 'BH-1', 2.0, 'STRUCK', '', '', '')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO insitu_tests "
+                "(project_id, hole_id, test_type, depth_from, depth_to, value_summary, notes, source_row_ref) "
+                "VALUES ('missing-pid', 'BH-1', 'SPT', 1.0, 1.5, '', '', '')"
+            )
+
+    assert store.delete_project(bundle.project.project_id) is True
+    with store._connect() as conn:
+        for table in ("water_observations", "insitu_tests"):
+            cnt = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE project_id = ?",
+                (bundle.project.project_id,),
+            ).fetchone()[0]
+            assert cnt == 0
+
+
+def test_water_observation_and_insitu_test_qa_rules() -> None:
+    engine = QAEngine()
+
+    # Valid observations and tests pass cleanly
+    valid_bundle = _make_bundle(
+        boreholes=[_make_borehole(hole_id="BH-1", depth_total=15.0)],
+        water_observations=[
+            WaterObservation(
+                hole_id="BH-1",
+                depth_water=0.0,
+                observation_type="STABILIZED",
+                observed_at="2026-03-01",
+                notes="Woda na powierzchni (ąćęłńóśźż)",
+            )
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-1",
+                test_type="DPL",
+                depth_from=3.0,
+                depth_to=3.0,
+                value_summary="N10=12",
+                notes="Badanie punktowe (ąćęłńóśźż)",
+            )
+        ],
+    )
+    assert engine.run(valid_bundle).findings == []
+
+    # DEPTH_NEGATIVE_OR_ZERO
+    neg_bundle = _make_bundle(
+        boreholes=[_make_borehole(hole_id="BH-1", depth_total=15.0)],
+        water_observations=[
+            WaterObservation(hole_id="BH-1", depth_water=-0.5, source_row_ref="w:neg")
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-1",
+                test_type="SPT",
+                depth_from=-1.0,
+                depth_to=1.0,
+                source_row_ref="t:neg",
+            ),
+            InSituTest(
+                hole_id="BH-1",
+                test_type="CPT",
+                depth_from=5.0,
+                depth_to=4.0,
+                source_row_ref="t:rev",
+            ),
+        ],
+    )
+    neg_findings = [
+        f for f in engine.run(neg_bundle).findings if f.code == "DEPTH_NEGATIVE_OR_ZERO"
+    ]
+    assert len(neg_findings) == 3
+    assert {f.table for f in neg_findings} == {"water_observations", "insitu_tests"}
+    assert all(f.severity == Severity.ERROR for f in neg_findings)
+
+    # DEPTH_EXCEEDS_EOH
+    eoh_bundle = _make_bundle(
+        boreholes=[_make_borehole(hole_id="BH-1", depth_total=10.0)],
+        water_observations=[
+            WaterObservation(hole_id="BH-1", depth_water=10.5, source_row_ref="w:eoh")
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-1",
+                test_type="CPT",
+                depth_from=8.0,
+                depth_to=12.0,
+                source_row_ref="t:eoh",
+            )
+        ],
+    )
+    eoh_findings = [
+        f for f in engine.run(eoh_bundle).findings if f.code == "DEPTH_EXCEEDS_EOH"
+    ]
+    assert len(eoh_findings) == 2
+    assert {f.table for f in eoh_findings} == {"water_observations", "insitu_tests"}
+    assert all(f.severity == Severity.ERROR for f in eoh_findings)
+
+    # ORPHAN_CHILD_RECORD
+    orphan_bundle = _make_bundle(
+        boreholes=[_make_borehole(hole_id="BH-1", depth_total=10.0)],
+        water_observations=[
+            WaterObservation(hole_id="BH-GHOST", depth_water=2.0, source_row_ref="w:orp")
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-GHOST",
+                test_type="SPT",
+                depth_from=2.0,
+                depth_to=2.5,
+                source_row_ref="t:orp",
+            )
+        ],
+    )
+    orphan_findings = [
+        f for f in engine.run(orphan_bundle).findings if f.code == "ORPHAN_CHILD_RECORD"
+    ]
+    assert len(orphan_findings) == 2
+    assert {f.table for f in orphan_findings} == {"water_observations", "insitu_tests"}
+    assert all(f.severity == Severity.ERROR for f in orphan_findings)
+
+    # ENCODING_OR_CTRL_CHARS across all text fields of WaterObservation & InSituTest
+    bad = "bad\x00text"
+    enc_bundle = _make_bundle(
+        boreholes=[_make_borehole(hole_id="BH-1", depth_total=10.0)],
+        water_observations=[
+            WaterObservation(
+                hole_id="BH-1",
+                depth_water=2.0,
+                observed_at=bad,
+                notes=bad,
+                source_row_ref="w:enc",
+            )
+        ],
+        insitu_tests=[
+            InSituTest(
+                hole_id="BH-1",
+                test_type="OTHER",
+                depth_from=1.0,
+                depth_to=2.0,
+                value_summary=bad,
+                notes=bad,
+                source_row_ref="t:enc",
+            )
+        ],
+    )
+    enc_findings = [
+        f for f in engine.run(enc_bundle).findings if f.code == "ENCODING_OR_CTRL_CHARS"
+    ]
+    assert len(enc_findings) == 4
+    assert {f.table for f in enc_findings} == {"water_observations", "insitu_tests"}
+    assert all(f.severity == Severity.ERROR for f in enc_findings)

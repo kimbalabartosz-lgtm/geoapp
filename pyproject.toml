@@ -39,10 +39,14 @@ gis = [
     "pyogrio>=0.9,<1.0",
     "shapely>=2.0,<3.0",
 ]
+mdb = [
+    "pyodbc>=5.0,<6.0",
+]
 dev = [
     "pytest>=8.2,<9.0",
     "mypy>=1.10,<2.0",
     "python-ags4>=1.0,<2.0",
+    "ruff>=0.6",
 ]
 
 [project.scripts]
@@ -58,8 +62,25 @@ packages = ["geobridge"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["openpyxl", "openpyxl.*", "pandas", "pandas.*", "python_ags4", "python_ags4.*"]
+module = [
+    "openpyxl",
+    "openpyxl.*",
+    "pandas",
+    "pandas.*",
+    "python_ags4",
+    "python_ags4.*",
+    "pyodbc",
+    "pyodbc.*",
+]
 ignore_missing_imports = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

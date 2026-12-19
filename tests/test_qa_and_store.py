@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from geobridge.models import Borehole, DatasetBundle, ProjectMeta, SCHEMA_VERSION
+from geobridge.models import SCHEMA_VERSION, Borehole, DatasetBundle, ProjectMeta
 from geobridge.qa.engine import QAEngine
 from geobridge.storage.sqlite_store import SQLiteStore
 from tests.fixtures.dirty_bundle import build_dirty_bundle
