@@ -27,29 +27,126 @@ Zaprojektowany z myślą o polskich układach odniesienia (**PUWG 1992 / `EPSG:2
 
 ## Instalacja
 
+Wymagany Python `>=3.11`.
+
 ```powershell
+git clone https://github.com/kimbalabartosz-lgtm/geoapp.git
+cd geoapp
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev,gis]"
-```
-
-Wersja podstawowa (bez opcjonalnego `[gis]` do testowania odczytu w `geopandas`):
-
-```powershell
 pip install -e .
 ```
 
-## Przykładowe użycie CLI
+Instalacja pełnego środowiska deweloperskiego (testy, `mypy`, `python-ags4`, `geopandas`, `pyogrio`):
+
+```powershell
+pip install -e ".[dev,gis]"
+```
+
+## Instrukcja użycia CLI krok po kroku
+
+### 1. Utwórz szablon Excela (lub przygotuj własny `.xlsx` / `.csv`)
 
 ```powershell
 geobridge template-xlsx dane.xlsx
-geobridge import-xlsx dane.xlsx --db projekt.sqlite --project-id proj-1 --crs 2180
-geobridge audit proj-1 --db projekt.sqlite --report-md raport.md --report-json raport.json
-geobridge propose-axis-swap proj-1 --db projekt.sqlite
-geobridge changeset-approve <CHANGESET_ID> --db projekt.sqlite --actor JanKowalski
-geobridge changeset-apply proj-1 --db projekt.sqlite --actor JanKowalski
-geobridge export-ags4 proj-1 wyjscie.ags --db projekt.sqlite
-geobridge export-gpkg proj-1 wyjscie.gpkg --db projekt.sqlite
+```
+
+Uzupełnij arkusze `boreholes` (otwory), `lithology` (warstwy) oraz `samples` (próbki). Importer rozpoznaje polskie i angielskie nazwy arkuszy/kolumn (np. `otwory`, `litologia`, `probki`, `id_otworu`, `od`, `do`, `rzedna`) oraz przecinki dziesiętne (`12,5`).
+
+### 2. Zaimportuj dane do bazy SQLite
+
+```powershell
+geobridge import-xlsx dane.xlsx --db projekt.sqlite --project-id moj-projekt --name "Obiekt testowy" --crs 2180 --depth-unit m --author "JanKowalski"
+```
+
+Dla katalogu z plikami CSV (`boreholes.csv`, `lithology.csv`, `samples.csv`):
+
+```powershell
+geobridge import-csv katalog_csv --db projekt.sqlite --project-id moj-projekt --crs 2180
+```
+
+Polecenie wylicza `SHA-256` danych źródłowych, rejestruje ewentualne błędy typów/kodowania jako ustalenia `IMPORT_*` oraz zapisuje wstępny raport QA w `projekt.sqlite`. Dodanie flagi `--strict` zwraca kod wyjścia `1`, jeśli wykryto błędy `ERROR`.
+
+### 3. Uruchom audyt QA/QC i wygeneruj raport
+
+```powershell
+geobridge audit moj-projekt --db projekt.sqlite --report-md raport.md --report-json raport.json
+```
+
+Dodatkowe opcje:
+- `--gap-tolerance 0.05` — zmiana tolerancji przerw między warstwami (domyślnie `0.05 m`),
+- `--json` — wynik audytu w formacie JSON na stdout.
+
+### 4. Napraw błędy przez `ChangeSet` (z pełnym śladem audytowym)
+
+Silnik QA nie modyfikuje danych automatycznie. Każda zmiana wymaga zatwierdzenia:
+
+```powershell
+# 1. Wygeneruj niezatwierdzone propozycje zamiany osi X/Y (jeśli wykryto zamianę osi)
+geobridge propose-axis-swap moj-projekt --db projekt.sqlite
+
+# 2. Zatwierdź wybrane changeset_id (zwrócone w tabeli powyżej)
+geobridge changeset-approve <CHANGESET_ID> --db projekt.sqlite --actor "JanKowalski"
+
+# 3. Zastosuj zatwierdzone zmiany w bazie SQLite
+geobridge changeset-apply moj-projekt --db projekt.sqlite --actor "JanKowalski"
+```
+
+Ręczna rejestracja poprawki dowolnego pola i podgląd historii zmian:
+
+```powershell
+geobridge changeset-create moj-projekt --db projekt.sqlite --table boreholes --record-key "BH:2" --field z_collar --old-value "112.0" --new-value "114.5" --reason "Korekta wg niwelacji geodezyjnej"
+geobridge audit-log moj-projekt --db projekt.sqlite
+geobridge projects --db projekt.sqlite
+```
+
+### 5. Wyeksportuj dane po przejściu bramki QA
+
+```powershell
+# Eksport do AGS4 v4.1 (oprogramowanie geotechniczne)
+geobridge export-ags4 moj-projekt wyjscie.ags --db projekt.sqlite
+
+# Eksport do OGC GeoPackage (QGIS / GIS)
+geobridge export-gpkg moj-projekt wyjscie.gpkg --db projekt.sqlite
+
+# Samodzielny eksport raportu audytowego (md lub json)
+geobridge export-report moj-projekt raport.md --db projekt.sqlite --format md
+```
+
+Bramka QA blokuje eksport przy obecności dowolnych błędów `ERROR` (w tym błędów typów `IMPORT_*`). Flaga `--force` pozwala awaryjnie wymusić zapis mimo błędów (niezalecane).
+
+## Konwencja współrzędnych PUWG
+
+- Dla układów **PUWG 1992 (`EPSG:2180`)** oraz **PUWG 2000 strefy 5–8 (`EPSG:2176`–`2179`)**:
+  - `x` oznacza **Northing** (`120k–860k` w `2180`, `5.4M–6.1M` w `2000`),
+  - `y` oznacza **Easting** (`140k–920k` w `2180`, `5.35M–8.65M` w `2000`).
+- Przy eksporcie do **GeoPackage (`.gpkg`)** geometria punktowa jest zapisywana w kolejności GIS `(Easting, Northing)`, aby warstwy otwierały się poprawnie m.in. w QGIS.
+
+## Użycie jako biblioteka w Pythonie
+
+```python
+from pathlib import Path
+from geobridge import (
+    QAEngine,
+    SQLiteStore,
+    export_ags4,
+    export_gpkg,
+    import_xlsx,
+)
+
+# 1. Import i audyt
+imp = import_xlsx(Path("dane.xlsx"), project_id="proj-1", crs_epsg=2180)
+report = QAEngine().run(imp.bundle)
+print("Passed gate:", report.passed_gate, "Errors:", report.error_count)
+
+# 2. Zapis do SQLite
+store = SQLiteStore("projekt.sqlite")
+store.save_bundle(imp.bundle, actor="skrypt")
+store.save_report(report)
+
+# 3. Eksport (rzuci ExportBlockedError przy błędach ERROR)
+export_ags4(imp.bundle, Path("wyjscie.ags"), extra_findings=imp.diagnostics)
+export_gpkg(imp.bundle, Path("wyjscie.gpkg"), extra_findings=imp.diagnostics)
 ```
 
 ## Zakres, znane ograniczenia i wyłączenie odpowiedzialności
