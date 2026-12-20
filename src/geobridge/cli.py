@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
@@ -899,3 +900,21 @@ def audit_log_cmd(
             e.reason,
         )
     console.print(table)
+
+
+def _ensure_utf8_streams() -> None:
+    """Ensure stdout/stderr can emit Polish UTF-8 and Rich box characters on Windows (e.g. cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if callable(reconfigure) and encoding not in {"utf-8", "utf8"}:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def main() -> None:
+    """CLI entrypoint initializing UTF-8 streams before Typer/Rich rendering."""
+    _ensure_utf8_streams()
+    app()

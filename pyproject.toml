@@ -50,7 +50,7 @@ dev = [
 ]
 
 [project.scripts]
-geobridge = "geobridge.cli:app"
+geobridge = "geobridge.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/geobridge"]

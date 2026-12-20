@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -419,3 +422,19 @@ def test_cli_import_mdb_reports_missing_driver_cleanly(tmp_path: Path) -> None:
     res = runner.invoke(app, ["import-mdb", str(fake_mdb), "--db", str(tmp_path / "db.sqlite")])
     assert res.exit_code == 1
     assert "pyodbc" in res.output or "ODBC" in res.output
+
+
+def test_cli_entrypoint_handles_cp1252_stdout_encoding() -> None:
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    env.pop("PYTHONUTF8", None)
+    proc = subprocess.run(
+        [sys.executable, "-m", "geobridge", "--help"],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    assert "geobridge" in stdout_text
+    assert "import-xlsx" in stdout_text
